@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -186,36 +187,36 @@ def basicvsrpp(
         pad_h = math.ceil(max(clip.height, min_res) / modulo) * modulo
 
     cache = {}
+    # torch keeps a CPU heap per thread and never returns it: on the changing frame threads every new one adds memory
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsbasicvsrpp")
 
     @torch.inference_mode()
+    def process(n: int, frames: list[vs.VideoFrame]) -> None:
+        img = torch.stack([frame_to_tensor(frame) for frame in frames]).unsqueeze(0)
+
+        if all(t > 0 for t in tile):
+            output = tile_process(img, scale, tile, tile_pad, device, pad_w, pad_h, module)
+        else:
+            img = img.to(device, non_blocking=True).clamp(0.0, 1.0)
+
+            h, w = img.shape[3:]
+            if need_pad := pad_w - w > 0 or pad_h - h > 0:
+                img = F.pad(img, (0, pad_w - w, 0, pad_h - h, 0, 0), "replicate")
+
+            output = module(img)
+            if need_pad:
+                output = output[:, :, :, : h * scale, : w * scale]
+
+        output = output.squeeze(0).detach().cpu().numpy()
+        for i in range(output.shape[0]):
+            cache[str(n + i)] = output[i]
+
     def inference(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
         if str(n) not in cache:
             cache.clear()
-
-            img = [frame_to_tensor(f[0])]
-            for i in range(1, length):
-                if n + i >= clip.num_frames:
-                    break
-                img.append(frame_to_tensor(clip.get_frame(n + i)))
-
-            img = torch.stack(img).unsqueeze(0)
-
-            if all(t > 0 for t in tile):
-                output = tile_process(img, scale, tile, tile_pad, device, pad_w, pad_h, module)
-            else:
-                img = img.to(device, non_blocking=True).clamp(0.0, 1.0)
-
-                h, w = img.shape[3:]
-                if need_pad := pad_w - w > 0 or pad_h - h > 0:
-                    img = F.pad(img, (0, pad_w - w, 0, pad_h - h, 0, 0), "replicate")
-
-                output = module(img)
-                if need_pad:
-                    output = output[:, :, :, : h * scale, : w * scale]
-
-            output = output.squeeze(0).detach().cpu().numpy()
-            for i in range(output.shape[0]):
-                cache[str(n + i)] = output[i]
+            # fetched here: only the frame thread knows the VapourSynth environment
+            frames = [f[0]] + [clip.get_frame(i) for i in range(n + 1, min(n + length, clip.num_frames))]
+            worker.submit(process, n, frames).result()
 
         return ndarray_to_frame(cache[str(n)], f[1].copy())
 
